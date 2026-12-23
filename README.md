@@ -66,6 +66,10 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 Проверенная локальная сборка: Gradle 8.13, AGP 8.11.2, Kotlin 2.2.10, `BUILD SUCCESSFUL`.
 
+### Сборка на GitHub Actions
+
+В репозитории настроен workflow `.github/workflows/build-apk.yml`: при push в `main`, pull request или ручном запуске он собирает debug-APK на JDK 17 + Android SDK 35 и загружает его в артефакты Actions (`DikiDiSMSSender-debug`). При push тега вида `v*` APK также прикрепляется к GitHub Release. APK имеет debug-подпись, поэтому для перехода на release-подпись потребуется отдельная настройка ключа.
+
 ## Первый запуск на телефоне
 
 1. Установите APK и откройте «NiNail SMS Sender».

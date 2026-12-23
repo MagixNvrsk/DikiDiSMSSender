@@ -15,6 +15,7 @@ Android-приложение для существующего SMS-шлюза **
 - `compileSdk 35`, `targetSdk 34`, `minSdk 29`, JDK 17.
 - Package/namespace: `ru.magixnvrsk.dikidismssender`.
 - Сборка: `.\gradlew.bat --no-daemon assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk`.
+- GitHub Actions: `.github/workflows/build-apk.yml` — сборка debug-APK на `ubuntu-latest` (JDK 17, Android SDK 35), загрузка в артефакт `DikiDiSMSSender-debug`; при теге `v*` — публикация в GitHub Release.
 - `local.properties` не коммитится (лежит в `.gitignore`).
 
 ## Структура
@@ -51,6 +52,7 @@ Android-приложение для существующего SMS-шлюза **
 ## Проверка
 
 - Сборка: `.\gradlew.bat --no-daemon assembleDebug` (проверено 2026-12-23: `BUILD SUCCESSFUL`).
+- GitHub Actions: workflow `.github/workflows/build-apk.yml`; APK доступен в артефактах запуска, а для тега `v*` — в GitHub Release. Для публикации workflow требуется scope `workflow` у GitHub-токена.
 - Ручная проверка на устройстве: разрешения → «Сохранить и проверить связь» → «Запустить службу» → тестовая SMS в `sms_outbox` → «Выполнить сейчас»/автоопрос → статус `sent` в приложении и на сервере.
 - На сервере проверить `GET /gateway/ping` и `GET /gateway/tasks` с токеном (без вывода токена в чат).
 

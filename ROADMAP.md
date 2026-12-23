@@ -18,6 +18,7 @@
 - [x] Разрешения SMS/уведомлений, кнопка запроса отключения оптимизации батареи, переход в настройки приложения.
 - [x] Серверный `GET /gateway/tasks` и `Database.list_sms_outbox` в NiNail; проверено на VPS.
 - [x] Документация: `README.md`, `AGENTS.md`, `ROADMAP.md`.
+- [x] GitHub Actions workflow `.github/workflows/build-apk.yml`: сборка debug-APK и загрузка в артефакт/Release по тегу.
 
 ## Этап 2. Ближайшие улучшения
 
