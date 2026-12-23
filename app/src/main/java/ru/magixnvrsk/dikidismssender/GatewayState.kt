@@ -7,8 +7,37 @@ import java.util.Date
 import java.util.Locale
 
 object GatewayState {
+    private const val STAMP_PATTERN = "yyyy-MM-dd HH:mm:ss"
+
     fun nowStamp(): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+        SimpleDateFormat(STAMP_PATTERN, Locale.getDefault()).format(Date())
+
+    fun formatStamp(ms: Long): String =
+        SimpleDateFormat(STAMP_PATTERN, Locale.getDefault()).format(Date(ms))
+
+    fun parseStampMs(value: String): Long? {
+        val text = value.trim()
+        if (text.length < 16) return null
+        return try {
+            val candidate = if (text.length == 16) "$text:00" else text
+            SimpleDateFormat(STAMP_PATTERN, Locale.getDefault()).parse(candidate)?.time
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveServerOffset(store: SecureStore, serverTime: String) {
+        val serverMs = parseStampMs(serverTime) ?: return
+        val offset = serverMs - System.currentTimeMillis()
+        store.putString(SecureStore.KEY_SERVER_OFFSET, offset.toString())
+    }
+
+    fun serverNowMs(store: SecureStore): Long {
+        val offset = store.getString(SecureStore.KEY_SERVER_OFFSET, "0").toLongOrNull() ?: 0L
+        return System.currentTimeMillis() + offset
+    }
+
+    fun serverNowStamp(store: SecureStore): String = formatStamp(serverNowMs(store))
 
     private fun bump(store: SecureStore) {
         store.putInt(SecureStore.KEY_VERSION, store.getInt(SecureStore.KEY_VERSION, 0) + 1)
@@ -64,6 +93,7 @@ object GatewayState {
     }
 
     fun saveState(store: SecureStore, state: StateInfo) {
+        saveServerOffset(store, state.serverTime)
         val taskIds = state.tasks.map { it.id }.toSet()
         val combined = ArrayList<SmsTask>()
         combined.addAll(state.tasks)
@@ -116,12 +146,58 @@ object GatewayState {
         bump(store)
     }
 
-    fun savePendingResult(store: SecureStore, id: Long, status: String, error: String) {
-        val obj = JSONObject()
-            .put("id", id)
-            .put("status", status)
-            .put("error", error.take(300))
-        store.putString(SecureStore.KEY_PENDING_RESULT, obj.toString())
+    private fun readPendingArray(store: SecureStore): JSONArray {
+        val raw = store.getString(SecureStore.KEY_PENDING_RESULT, "")
+        if (raw.isBlank()) return JSONArray()
+        return try {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONArray().put(JSONObject(trimmed))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
+    fun pendingResults(store: SecureStore): List<JSONObject> {
+        val array = readPendingArray(store)
+        val result = ArrayList<JSONObject>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            result.add(obj)
+        }
+        return result
+    }
+
+    fun appendPendingResult(store: SecureStore, id: Long, status: String, error: String) {
+        val old = readPendingArray(store)
+        val out = JSONArray()
+        for (i in 0 until old.length()) {
+            val obj = old.optJSONObject(i) ?: continue
+            if (obj.optLong("id", 0L) == id) continue
+            out.put(obj)
+        }
+        out.put(
+            JSONObject()
+                .put("id", id)
+                .put("status", status)
+                .put("error", error.take(300))
+        )
+        store.putString(SecureStore.KEY_PENDING_RESULT, out.toString())
+        bump(store)
+    }
+
+    fun removePendingResult(store: SecureStore, id: Long) {
+        val old = readPendingArray(store)
+        val out = JSONArray()
+        for (i in 0 until old.length()) {
+            val obj = old.optJSONObject(i) ?: continue
+            if (obj.optLong("id", 0L) == id) continue
+            out.put(obj)
+        }
+        if (out.length() == 0) {
+            store.remove(SecureStore.KEY_PENDING_RESULT)
+        } else {
+            store.putString(SecureStore.KEY_PENDING_RESULT, out.toString())
+        }
         bump(store)
     }
 

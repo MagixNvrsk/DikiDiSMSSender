@@ -107,6 +107,7 @@ class SecureStore(context: Context) {
         const val KEY_TASKS_FETCHED = "tasks_fetched_at"
         const val KEY_HISTORY_JSON = "history_json"
         const val KEY_PENDING_RESULT = "pending_result"
+        const val KEY_SERVER_OFFSET = "server_time_offset"
         const val KEY_VERSION = "state_version"
     }
 }

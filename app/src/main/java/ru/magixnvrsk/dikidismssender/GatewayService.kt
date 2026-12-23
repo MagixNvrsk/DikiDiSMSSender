@@ -244,28 +244,95 @@ class GatewayService : Service() {
         return GatewayConfig(GatewayApi.normalizeBaseUrl(rawUrl), token, device, interval)
     }
 
-    private fun flushPendingResult(cfg: GatewayConfig): Boolean {
-        val raw = store.getString(SecureStore.KEY_PENDING_RESULT, "")
-        if (raw.isBlank()) return true
-        val obj = try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            GatewayState.clearPendingResult(store)
-            return true
-        }
-        val id = obj.optLong("id", 0L)
-        val status = obj.optString("status", "failed")
-        val error = obj.optString("error", "")
-        return try {
-            if (GatewayApi.reportResult(cfg.baseUrl, cfg.token, cfg.device, id, status, error)) {
-                GatewayState.clearPendingResult(store)
-                true
-            } else {
+    private fun flushPendingResults(cfg: GatewayConfig): Boolean {
+        val pending = GatewayState.pendingResults(store)
+        if (pending.isEmpty()) return true
+        for (obj in pending) {
+            val id = obj.optLong("id", 0L)
+            val status = obj.optString("status", "failed")
+            val error = obj.optString("error", "")
+            if (id <= 0L) {
+                GatewayState.removePendingResult(store, id)
+                continue
+            }
+            val ok = try {
+                GatewayApi.reportResult(cfg.baseUrl, cfg.token, cfg.device, id, status, error)
+            } catch (e: Exception) {
+                Log.w(TAG, "report result #$id: ${e.message}")
                 false
             }
-        } catch (_: Exception) {
-            false
+            if (ok) {
+                GatewayState.removePendingResult(store, id)
+            } else {
+                return false
+            }
         }
+        return GatewayState.pendingResults(store).isEmpty()
+    }
+
+    private fun fetchAndSave(cfg: GatewayConfig): StateInfo? {
+        val state = GatewayApi.fetchState(cfg.baseUrl, cfg.token, cfg.device)
+        if (state == null) {
+            GatewayState.saveTasks(store, null, false)
+            GatewayState.setStatus(store, "Сервер не поддерживает полный список задач")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return null
+        }
+        GatewayState.saveState(store, state)
+        return state
+    }
+
+    private fun hhmmToMinutes(value: String, defaultMinutes: Int): Int {
+        val parts = value.trim().split(":")
+        if (parts.size < 2) return defaultMinutes
+        val hh = parts[0].toIntOrNull() ?: return defaultMinutes
+        val mm = parts[1].toIntOrNull() ?: return defaultMinutes
+        return (hh * 60 + mm).coerceIn(0, 24 * 60)
+    }
+
+    private fun windowOpen(state: StateInfo, nowStamp: String): Boolean {
+        val start = hhmmToMinutes(state.windowFrom, 9 * 60)
+        val end = hhmmToMinutes(state.windowTo, 19 * 60)
+        if (start == end) return true
+        if (nowStamp.length < 16) return state.windowOpen
+        val hh = nowStamp.substring(11, 13).toIntOrNull() ?: return state.windowOpen
+        val mm = nowStamp.substring(14, 16).toIntOrNull() ?: return state.windowOpen
+        val cur = hh * 60 + mm
+        return if (start < end) cur >= start && cur < end else cur >= start || cur < end
+    }
+
+    private fun secondsUntilWindowOpen(state: StateInfo, nowStamp: String): Int {
+        val start = hhmmToMinutes(state.windowFrom, 9 * 60)
+        val end = hhmmToMinutes(state.windowTo, 19 * 60)
+        if (start == end) return 0
+        if (nowStamp.length < 19) return 60
+        val hh = nowStamp.substring(11, 13).toIntOrNull() ?: return 60
+        val mm = nowStamp.substring(14, 16).toIntOrNull() ?: return 60
+        val ss = nowStamp.substring(17, 19).toIntOrNull() ?: 0
+        val cur = hh * 3600 + mm * 60 + ss
+        var target = start * 60
+        if (target <= cur) target += 24 * 3600
+        return (target - cur).coerceAtLeast(1)
+    }
+
+    private fun computeWaitSec(state: StateInfo, interval: Int): Int {
+        val nowMs = GatewayState.serverNowMs(store)
+        val nowStamp = GatewayState.formatStamp(nowMs)
+        var wait = maxOf(interval, state.nextPollAfter)
+        val pending = state.tasks.filter { it.status == "pending" }
+        val future = pending.filter { it.scheduledAt.isNotBlank() && it.scheduledAt > nowStamp }
+        if (future.isNotEmpty()) {
+            val earliest = future.mapNotNull { GatewayState.parseStampMs(it.scheduledAt) }.minOrNull()
+            if (earliest != null) {
+                val secs = ((earliest - nowMs) / 1000L).toInt()
+                wait = minOf(wait, secs.coerceAtLeast(5))
+            }
+        }
+        if (!windowOpen(state, nowStamp)) {
+            wait = minOf(wait, secondsUntilWindowOpen(state, nowStamp).coerceAtLeast(5))
+        }
+        return wait.coerceAtLeast(5)
     }
 
     private fun refreshStateQuietly(cfg: GatewayConfig) {
@@ -321,77 +388,7 @@ class GatewayService : Service() {
             return
         }
         try {
-            if (!flushPendingResult(cfg)) {
-                GatewayState.setStatus(store, "Ожидает отправки отчёт о предыдущей SMS; повтор...")
-                refreshNotification()
-                return
-            }
-            val state = GatewayApi.fetchState(cfg.baseUrl, cfg.token, cfg.device)
-            if (state == null) {
-                GatewayState.saveTasks(store, null, false)
-                GatewayState.setStatus(store, "Сервер не поддерживает полный список задач")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            GatewayState.saveState(store, state)
-            if (!state.gatewayEnabled) {
-                GatewayState.setStatus(store, "Шлюз на сервере выключен")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            if (!state.windowOpen) {
-                GatewayState.setStatus(store, "Окно SMS закрыто")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            if (state.tasks.none { it.status == "pending" }) {
-                val suffix = if (state.reminders.isNotEmpty()) "; напоминаний: ${state.reminders.size}" else ""
-                GatewayState.setStatus(store, "Очередь SMS пуста$suffix")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            // Перед отправкой ещё раз обновляем список и настройки с сервера.
-            val fresh = GatewayApi.fetchState(cfg.baseUrl, cfg.token, cfg.device)
-            if (fresh == null) {
-                GatewayState.setStatus(store, "Список задач на сервере недоступен")
-                refreshNotification()
-                return
-            }
-            GatewayState.saveState(store, fresh)
-            if (!fresh.gatewayEnabled || !fresh.windowOpen) {
-                GatewayState.setStatus(store, if (!fresh.gatewayEnabled) "Шлюз на сервере выключен" else "Окно SMS закрыто")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            val pending = fresh.tasks.filter { it.status == "pending" }
-            if (pending.isEmpty()) {
-                GatewayState.setStatus(store, "Задача отменена или очередь изменилась; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return
-            }
-            val target = pending.first()
-            val next = GatewayApi.takeNextSms(cfg.baseUrl, cfg.token, cfg.device, target.id)
-            val sms = next.sms
-            if (sms == null) {
-                val reason = when {
-                    next.windowClosed -> "Окно SMS закрыто"
-                    next.taskUnavailable -> "Задача #${target.id} отменена или уже выполнена"
-                    else -> "Очередь SMS пуста"
-                }
-                refreshStateQuietly(cfg)
-                GatewayState.setStatus(store, reason)
-                GatewayState.touchLastSync(store)
-            } else {
-                sendTask(cfg, sms)
-                refreshStateQuietly(cfg)
-                GatewayState.touchLastSync(store)
-            }
+            processOnce(cfg)
         } catch (e: ApiException) {
             handleApiError(e)
         } catch (e: Exception) {
@@ -407,97 +404,102 @@ class GatewayService : Service() {
             refreshNotification()
             return 30
         }
-        val interval = cfg.intervalSec
-        try {
-            if (!flushPendingResult(cfg)) {
-                GatewayState.setStatus(store, "Ожидает отправки отчёт о SMS; повтор через 15 с")
-                refreshNotification()
-                return 15
-            }
-            val state = GatewayApi.fetchState(cfg.baseUrl, cfg.token, cfg.device)
-            if (state == null) {
-                GatewayState.saveTasks(store, null, false)
-                GatewayState.setStatus(store, "Сервер не поддерживает полный список задач")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, 30)
-            }
-            GatewayState.saveState(store, state)
-            if (!state.gatewayEnabled) {
-                GatewayState.setStatus(store, "Шлюз на сервере выключен; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, state.nextPollAfter)
-            }
-            if (!state.windowOpen) {
-                GatewayState.setStatus(store, "Окно SMS закрыто; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, state.nextPollAfter)
-            }
-            if (state.tasks.none { it.status == "pending" }) {
-                val suffix = if (state.reminders.isNotEmpty()) "; напоминаний: ${state.reminders.size}" else ""
-                GatewayState.setStatus(store, "Очередь SMS пуста$suffix; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, state.nextPollAfter)
-            }
-            // Перед каждой отправкой повторно получаем актуальный список и настройки.
-            val fresh = GatewayApi.fetchState(cfg.baseUrl, cfg.token, cfg.device)
-            if (fresh == null) {
-                GatewayState.setStatus(store, "Список задач на сервере недоступен; ожидание")
-                refreshNotification()
-                return maxOf(interval, 30)
-            }
-            GatewayState.saveState(store, fresh)
-            if (!fresh.gatewayEnabled) {
-                GatewayState.setStatus(store, "Шлюз на сервере выключен; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, fresh.nextPollAfter)
-            }
-            if (!fresh.windowOpen) {
-                GatewayState.setStatus(store, "Окно SMS закрыто; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, fresh.nextPollAfter)
-            }
-            val pending = fresh.tasks.filter { it.status == "pending" }
-            if (pending.isEmpty()) {
-                GatewayState.setStatus(store, "Задача отменена или очередь изменилась; ожидание")
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, fresh.nextPollAfter)
-            }
-            val target = pending.first()
-            val next = GatewayApi.takeNextSms(cfg.baseUrl, cfg.token, cfg.device, target.id)
-            val sms = next.sms
-            if (sms == null) {
-                val reason = when {
-                    next.windowClosed -> "Окно SMS закрыто; ожидание"
-                    next.taskUnavailable -> "Задача #${target.id} отменена или уже выполнена"
-                    else -> "Очередь SMS пуста; ожидание"
-                }
-                refreshStateQuietly(cfg)
-                GatewayState.setStatus(store, reason)
-                GatewayState.touchLastSync(store)
-                refreshNotification()
-                return maxOf(interval, next.nextPollAfter)
-            }
-            sendTask(cfg, sms)
-            refreshStateQuietly(cfg)
-            GatewayState.touchLastSync(store)
-            refreshNotification()
-            return maxOf(interval, next.nextPollAfter)
+        return try {
+            processOnce(cfg)
         } catch (e: ApiException) {
             handleApiError(e)
             refreshNotification()
-            return maxOf(interval, 30)
+            maxOf(cfg.intervalSec, 30)
         } catch (e: Exception) {
             GatewayState.setStatus(store, "Сеть недоступна: ${e.message ?: e.javaClass.simpleName}")
             refreshNotification()
+            15
+        }
+    }
+
+    private fun processOnce(cfg: GatewayConfig): Int {
+        val interval = cfg.intervalSec
+        if (!flushPendingResults(cfg)) {
+            GatewayState.setStatus(store, "Ожидает отправки отчёт о SMS; повтор через 15 с")
+            refreshNotification()
             return 15
         }
+        val state = fetchAndSave(cfg) ?: return maxOf(interval, 30)
+        if (!state.gatewayEnabled) {
+            GatewayState.setStatus(store, "Шлюз на сервере выключен; ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return maxOf(interval, state.nextPollAfter)
+        }
+        val nowStamp = GatewayState.serverNowStamp(store)
+        val pending = state.tasks.filter { it.status == "pending" }
+        if (pending.isEmpty()) {
+            val suffix = if (state.reminders.isNotEmpty()) "; напоминаний: ${state.reminders.size}" else ""
+            GatewayState.setStatus(store, "Очередь SMS пуста$suffix; ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return computeWaitSec(state, interval)
+        }
+        val due = pending.filter { it.scheduledAt.isBlank() || it.scheduledAt <= nowStamp }
+        if (due.isEmpty()) {
+            val nearest = pending.firstOrNull { it.scheduledAt.isNotBlank() }?.scheduledAt ?: ""
+            GatewayState.setStatus(store, "В очереди ${pending.size}; ближайшая SMS на $nearest; ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return computeWaitSec(state, interval)
+        }
+        if (!windowOpen(state, nowStamp)) {
+            GatewayState.setStatus(store, "Окно SMS закрыто (${state.windowFrom}–${state.windowTo}); ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return computeWaitSec(state, interval)
+        }
+        // Перед отправкой повторно получаем актуальные задачи и настройки с сервера.
+        val fresh = fetchAndSave(cfg) ?: return maxOf(interval, 30)
+        if (!fresh.gatewayEnabled) {
+            GatewayState.setStatus(store, "Шлюз на сервере выключен; ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return maxOf(interval, fresh.nextPollAfter)
+        }
+        val nowStamp2 = GatewayState.serverNowStamp(store)
+        if (!windowOpen(fresh, nowStamp2)) {
+            GatewayState.setStatus(store, "Окно SMS закрыто (${fresh.windowFrom}–${fresh.windowTo}); ожидание")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return computeWaitSec(fresh, interval)
+        }
+        val freshPending = fresh.tasks.filter { it.status == "pending" }
+        val freshDue = freshPending.filter { it.scheduledAt.isBlank() || it.scheduledAt <= nowStamp2 }
+        if (freshDue.isEmpty()) {
+            val suffix = if (freshPending.isEmpty()) "Задача отменена или очередь изменилась" else "Нет задач, время которых подошло"
+            val tail = if (fresh.reminders.isNotEmpty()) "; напоминаний: ${fresh.reminders.size}" else ""
+            GatewayState.setStatus(store, "$suffix; ожидание$tail")
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return maxOf(15, minOf(interval, fresh.nextPollAfter))
+        }
+        val target = freshDue.first()
+        val next = GatewayApi.takeNextSms(cfg.baseUrl, cfg.token, cfg.device, target.id)
+        val sms = next.sms
+        if (sms == null) {
+            val reason = when {
+                next.taskUnavailable -> "Задача #${target.id} отменена или уже выполнена"
+                next.windowClosed -> "Окно SMS закрыто"
+                else -> "Очередь SMS пуста; ожидание"
+            }
+            refreshStateQuietly(cfg)
+            GatewayState.setStatus(store, reason)
+            GatewayState.touchLastSync(store)
+            refreshNotification()
+            return 15
+        }
+        sendTask(cfg, sms)
+        refreshStateQuietly(cfg)
+        GatewayState.touchLastSync(store)
+        refreshNotification()
+        // Сразу проверяем, есть ли ещё готовые задачи.
+        return 2
     }
 
     private fun sendTask(cfg: GatewayConfig, sms: SmsTask) {
@@ -507,19 +509,23 @@ class GatewayService : Service() {
         val status = if (result.success) "sent" else "failed"
         val error = result.error.take(300)
         GatewayState.appendHistory(store, sms, status, error)
-        val reported = try {
+        var reported = try {
             GatewayApi.reportResult(cfg.baseUrl, cfg.token, cfg.device, sms.id, status, error)
         } catch (e: Exception) {
             Log.w(TAG, "report result: ${e.message}")
             false
         }
         if (!reported) {
-            GatewayState.savePendingResult(store, sms.id, status, error)
+            GatewayState.appendPendingResult(store, sms.id, status, error)
+            // Повторяем отчёт сразу, если сеть уже доступна.
+            if (flushPendingResults(cfg)) {
+                reported = true
+            }
         }
         val text = when {
-            result.success && reported -> "SMS #${sms.id} отправлено"
+            result.success && reported -> "SMS #${sms.id} отправлено; отчёт принят сервером"
             result.success -> "SMS #${sms.id} отправлено; отчёт будет повторён"
-            reported -> "Ошибка SMS #${sms.id}: $error"
+            reported -> "Ошибка SMS #${sms.id}: $error; отчёт принят сервером"
             else -> "Ошибка SMS #${sms.id}: $error; отчёт будет повторён"
         }
         GatewayState.setStatus(store, text)
