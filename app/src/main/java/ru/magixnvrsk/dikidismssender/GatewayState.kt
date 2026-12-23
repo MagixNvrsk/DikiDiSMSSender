@@ -46,7 +46,12 @@ object GatewayState {
         .put("text", task.text)
         .put("attempt", task.attempt)
         .put("status", task.status)
+        .put("task_type", task.taskType)
+        .put("notification_id", task.notificationId)
+        .put("appointment_id", task.appointmentId)
+        .put("kind", task.kind)
         .put("created_at", task.createdAt)
+        .put("scheduled_at", task.scheduledAt)
         .put("expires_at", task.expiresAt)
 
     fun saveTasks(store: SecureStore, tasks: List<SmsTask>?, supported: Boolean) {
@@ -55,6 +60,34 @@ object GatewayState {
         store.putString(SecureStore.KEY_TASKS_JSON, array.toString())
         store.putBoolean(SecureStore.KEY_TASKS_SUPPORTED, supported)
         store.putString(SecureStore.KEY_TASKS_FETCHED, nowStamp())
+        bump(store)
+    }
+
+    fun saveState(store: SecureStore, state: StateInfo) {
+        val taskIds = state.tasks.map { it.id }.toSet()
+        val combined = ArrayList<SmsTask>()
+        combined.addAll(state.tasks)
+        state.reminders
+            .filter { it.id == 0L || !taskIds.contains(it.id) }
+            .forEach { combined.add(it) }
+        val array = JSONArray()
+        combined.forEach { array.put(taskJson(it)) }
+        store.putString(SecureStore.KEY_TASKS_JSON, array.toString())
+        store.putBoolean(SecureStore.KEY_TASKS_SUPPORTED, true)
+        store.putString(SecureStore.KEY_TASKS_FETCHED, nowStamp())
+        val window = if (state.windowOpen) "открыто" else "закрыто"
+        val outboxText = if (state.outbox.isEmpty()) "пусто" else {
+            state.outbox.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        }
+        val text = buildString {
+            append("Сервер: ${state.serverTime.ifBlank { "—" }}\n")
+            append("Окно SMS: ${state.windowFrom}–${state.windowTo} ($window)\n")
+            append("Шлюз на сервере: ${if (state.gatewayEnabled) "включён" else "выключен"}\n")
+            append("Ожидает SMS: ${state.pending}; задач: ${state.tasks.size}; напоминаний: ${state.reminders.size}\n")
+            append("Очередь: $outboxText")
+        }
+        store.putString(SecureStore.KEY_SERVER_STATUS, text)
+        store.putString(SecureStore.KEY_LAST_PING, nowStamp())
         bump(store)
     }
 

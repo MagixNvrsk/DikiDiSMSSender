@@ -403,7 +403,9 @@ class MainActivity : Activity() {
     }
 
     private fun statusLabel(status: String): String = when (status.lowercase()) {
+        "scheduled" -> "запланировано"
         "pending" -> "ожидает"
+        "queued" -> "в очереди"
         "taken" -> "выполняется"
         "sent" -> "отправлено"
         "failed" -> "ошибка"
@@ -443,14 +445,25 @@ class MainActivity : Activity() {
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val id = obj.optLong("id", 0L)
+            val taskType = obj.optString("task_type", "outbox")
+            val notificationId = obj.optLong("notification_id", 0L)
             val phone = obj.optString("phone", "").ifBlank { "—" }
             val text = obj.optString("text", "").take(500)
             val status = statusLabel(obj.optString("status", "pending"))
             val attempt = obj.optInt("attempt", 0)
+            val scheduledAt = obj.optString("scheduled_at", "")
+            val kind = obj.optString("kind", "")
             val tv = TextView(this)
             tv.text = buildString {
-                append("#$id · $phone · $status")
-                if (attempt > 0) append(" · попытка $attempt")
+                if (taskType == "reminder" || (id == 0L && notificationId > 0L)) {
+                    append("Напоминание #$notificationId · $phone · $status")
+                    if (scheduledAt.isNotBlank()) append(" · $scheduledAt")
+                    if (kind.isNotBlank()) append(" · $kind")
+                } else {
+                    append("#$id · $phone · $status")
+                    if (attempt > 0) append(" · попытка $attempt")
+                    if (scheduledAt.isNotBlank()) append(" · $scheduledAt")
+                }
                 append("\n")
                 append(text)
             }

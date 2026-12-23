@@ -12,7 +12,12 @@ data class SmsTask(
     val text: String,
     val attempt: Int = 0,
     val status: String = "pending",
+    val taskType: String = "outbox",
+    val notificationId: Long = 0L,
+    val appointmentId: String = "",
+    val kind: String = "",
     val createdAt: String = "",
+    val scheduledAt: String = "",
     val expiresAt: String = ""
 )
 
@@ -32,10 +37,24 @@ data class TasksInfo(
     val outbox: Map<String, Int>
 )
 
+data class StateInfo(
+    val serverTime: String,
+    val windowOpen: Boolean,
+    val windowFrom: String,
+    val windowTo: String,
+    val pending: Int,
+    val gatewayEnabled: Boolean,
+    val outbox: Map<String, Int>,
+    val tasks: List<SmsTask>,
+    val reminders: List<SmsTask>,
+    val nextPollAfter: Int = 300
+)
+
 data class NextSmsResult(
     val sms: SmsTask?,
     val windowClosed: Boolean,
-    val nextPollAfter: Int
+    val nextPollAfter: Int,
+    val taskUnavailable: Boolean = false
 )
 
 object GatewayApi {
@@ -108,22 +127,38 @@ object GatewayApi {
         return result
     }
 
-    private fun parseTask(obj: JSONObject, defaultStatus: String): SmsTask {
-        val rawId = obj.opt("id")
-        val id = when (rawId) {
-            is Number -> rawId.toLong()
-            is String -> rawId.toLongOrNull() ?: 0L
-            else -> 0L
-        }
+    private fun optLong(obj: JSONObject, key: String): Long = when (val raw = obj.opt(key)) {
+        is Number -> raw.toLong()
+        is String -> raw.toLongOrNull() ?: 0L
+        else -> 0L
+    }
+
+    private fun parseTask(obj: JSONObject, defaultType: String, defaultStatus: String): SmsTask {
+        val taskType = obj.optString("type", defaultType).ifBlank { defaultType }
         return SmsTask(
-            id = id,
+            id = optLong(obj, "id"),
             phone = obj.optString("phone", "").trim(),
             text = obj.optString("text", ""),
             attempt = obj.optInt("attempt", obj.optInt("attempts", 0)),
             status = obj.optString("status", defaultStatus).ifBlank { defaultStatus },
+            taskType = taskType,
+            notificationId = optLong(obj, "notification_id"),
+            appointmentId = obj.optString("appointment_id", ""),
+            kind = obj.optString("kind", ""),
             createdAt = obj.optString("created_at", ""),
+            scheduledAt = obj.optString("scheduled_at", ""),
             expiresAt = obj.optString("expires_at", "")
         )
+    }
+
+    private fun parseTaskArray(array: org.json.JSONArray?, defaultType: String, defaultStatus: String): List<SmsTask> {
+        val tasks = ArrayList<SmsTask>()
+        if (array == null) return tasks
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            tasks.add(parseTask(obj, defaultType, defaultStatus))
+        }
+        return tasks
     }
 
     fun ping(baseUrl: String, token: String, device: String): PingInfo {
@@ -141,8 +176,34 @@ object GatewayApi {
         )
     }
 
-    fun fetchTasks(baseUrl: String, token: String, device: String, limit: Int = 50): TasksInfo? {
-        val url = "${normalizeBaseUrl(baseUrl)}/gateway/tasks?limit=${limit.coerceIn(1, 100)}"
+    fun fetchState(baseUrl: String, token: String, device: String): StateInfo? {
+        val url = "${normalizeBaseUrl(baseUrl)}/gateway/tasks"
+        val data = try {
+            requestJson("GET", url, token, device)
+        } catch (e: ApiException) {
+            if (e.statusCode == 404 || e.statusCode == 405) return null
+            throw e
+        }
+        val window = data.optJSONObject("window")
+        val tasks = parseTaskArray(data.optJSONArray("tasks"), "outbox", "pending")
+        val reminders = parseTaskArray(data.optJSONArray("reminders"), "reminder", "scheduled")
+        return StateInfo(
+            serverTime = data.optString("time", ""),
+            windowOpen = data.optBoolean("window_open", false),
+            windowFrom = window?.optString("from", "09:00") ?: "09:00",
+            windowTo = window?.optString("to", "19:00") ?: "19:00",
+            pending = data.optInt("pending", tasks.count { it.status == "pending" }),
+            gatewayEnabled = data.optBoolean("gateway_enabled", false),
+            outbox = parseOutbox(data.optJSONObject("outbox")),
+            tasks = tasks,
+            reminders = reminders,
+            nextPollAfter = data.optInt("next_poll_after", 300).coerceAtLeast(15)
+        )
+    }
+
+    fun fetchTasks(baseUrl: String, token: String, device: String, limit: Int? = null): TasksInfo? {
+        val query = if (limit == null) "" else "?limit=${limit.coerceIn(1, 1000)}"
+        val url = "${normalizeBaseUrl(baseUrl)}/gateway/tasks$query"
         val data = try {
             requestJson("GET", url, token, device)
         } catch (e: ApiException) {
@@ -150,11 +211,7 @@ object GatewayApi {
             throw e
         }
         val array = data.optJSONArray("tasks") ?: return null
-        val tasks = ArrayList<SmsTask>()
-        for (i in 0 until array.length()) {
-            val obj = array.optJSONObject(i) ?: continue
-            tasks.add(parseTask(obj, "pending"))
-        }
+        val tasks = parseTaskArray(array, "outbox", "pending")
         return TasksInfo(
             tasks = tasks,
             pending = data.optInt("pending", tasks.count { it.status == "pending" }),
@@ -162,16 +219,20 @@ object GatewayApi {
         )
     }
 
-    fun takeNextSms(baseUrl: String, token: String, device: String): NextSmsResult {
+    fun takeNextSms(baseUrl: String, token: String, device: String, preferredId: Long? = null): NextSmsResult {
         val url = "${normalizeBaseUrl(baseUrl)}/gateway/sms/next"
         val body = JSONObject().put("device", device)
+        if (preferredId != null && preferredId > 0L) {
+            body.put("id", preferredId)
+        }
         val data = requestJson("POST", url, token, device, body)
         val smsObj = data.optJSONObject("sms")
-        val sms = smsObj?.let { parseTask(it, "taken") }
+        val sms = smsObj?.let { parseTask(it, "outbox", "taken") }
         return NextSmsResult(
             sms = sms,
             windowClosed = data.optBoolean("window_closed", false),
-            nextPollAfter = data.optInt("next_poll_after", 300).coerceAtLeast(15)
+            nextPollAfter = data.optInt("next_poll_after", 300).coerceAtLeast(15),
+            taskUnavailable = data.optBoolean("task_unavailable", false)
         )
     }
 

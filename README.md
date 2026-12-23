@@ -10,7 +10,9 @@ Android-клиент SMS-шлюза **NiNail** (DIKIDI Sync). Приложени
 - Шифрованное хранение настроек и состояния: Android Keystore (AES/GCM), `allowBackup=false`.
 - Постоянный foreground-сервис с уведомлением, `START_STICKY`, `PARTIAL_WAKE_LOCK`.
 - Автозапуск после перезагрузки (`BOOT_COMPLETED`) и обновления приложения, если служба была включена.
-- Периодический опрос сервера: настройки и статус (`/gateway/ping`), список очереди (`/gateway/tasks`), получение задачи (`/gateway/sms/next`), отчёт о результате (`/gateway/sms/result`).
+- Периодический опрос сервера: полное состояние (`/gateway/tasks`) — настройки окна SMS, активные задачи `tasks`, незавершённые напоминания `reminders` (включая запланированные на будущее), а также статус `gateway_enabled`; получение задачи (`/gateway/sms/next`) и отчёт о результате (`/gateway/sms/result`).
+- При каждом подключении/синхронизации приложение заново получает актуальный список и настройки окна; перед отправкой каждой SMS повторно запрашивает состояние сервера и не отправляет отменённую/удалённую задачу.
+- После отправки SMS результат отправляется на сервер; сервер обновляет логи и список задач, а приложение сразу обновляет локальную очередь и историю.
 - Отправка SMS через `SmsManager`, включая длинные SMS (multipart), ожидание системного отчёта об отправке.
 - Повторная отправка отчёта о результате, если сеть пропала после отправки SMS.
 - Экран задач планировщика и история последних выполнений.
@@ -30,18 +32,18 @@ Content-Type: application/json
 
 Эндпоинты:
 
-- `GET /gateway/ping` — статус шлюза, окно SMS, очередь, `gateway_enabled`.
-- `GET /gateway/tasks?limit=50` — список активных задач очереди (`pending`, `taken`) и сводка.
-- `POST /gateway/sms/next` — получить следующую задачу:
+- `GET /gateway/ping` — полное состояние шлюза: `time`, `window_open`, `window` (`from`/`to`), `gateway_enabled`, `pending`, `outbox`, `next_poll_after`, `tasks` и `reminders`.
+- `GET /gateway/tasks` — то же полное состояние (без `limit` возвращает все активные задачи); `tasks` — активные задачи `sms_outbox` (`pending`/`taken`), `reminders` — все незавершённые напоминания, включая запланированные на будущее (`scheduled`/`pending`, с `notification_id`, `appointment_id`, `kind`, `scheduled_at`, `outbox_id`, `phone`, `text`).
+- `POST /gateway/sms/next` — получить задачу; можно указать `id` конкретной задачи из обновлённого списка:
   ```json
-  {"device": "android-phone"}
+  {"device": "android-phone", "id": 1}
   ```
-  Ответ: `{"ok": true, "sms": {"id": 1, "phone": "...", "text": "...", "attempt": 1}, "next_poll_after": 300}` либо `sms: null`.
+  Ответ: `{"ok": true, "sms": {"id": 1, "phone": "...", "text": "...", "attempt": 1}, "next_poll_after": 300, "task_unavailable": false}` либо `sms: null`; если запись отменена/удалена, сервер отменяет задачу и возвращает `task_unavailable: true`.
 - `POST /gateway/sms/result` — сообщить результат:
   ```json
   {"id": 1, "status": "sent", "error": "", "device": "android-phone"}
   ```
-  `status`: `sent` или `failed`.
+  `status`: `sent` или `failed`. Сервер идемпотентно обновляет `sms_outbox`, связанное уведомление и лог; после этого задача исчезает из активного списка.
 
 Серверный код шлюза и его заметки: `/opt/dikidi-sync/app/gateway.py`, `/opt/dikidi-sync/AGENTS.md`.
 

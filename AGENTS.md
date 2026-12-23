@@ -32,12 +32,13 @@ Android-приложение для существующего SMS-шлюза **
 ## Протокол NiNail
 
 Заголовки: `X-Gateway-Token`, `X-Device-Name`.
-- `GET /gateway/ping` → `ok`, `time`, `window_open`, `window.from/to`, `pending`, `outbox`, `gateway_enabled`.
-- `GET /gateway/tasks?limit=50` → то же + `tasks: [{id, phone, text, status, device, attempts, created_at, taken_at, sent_at, error, expires_at}]` (статусы `pending`/`taken`). Если сервер вернёт 404/405, приложение показывает fallback «список задач недоступен».
-- `POST /gateway/sms/next` `{"device": "..."}` → `{"ok": true, "sms": {"id", "phone", "text", "attempt"} | null, "window_closed": bool, "next_poll_after": 300}`.
-- `POST /gateway/sms/result` `{"id", "status": "sent"|"failed", "error", "device"}` → `{"ok": true}`.
+- `GET /gateway/ping` и `GET /gateway/tasks` → полное состояние: `ok`, `time`, `window_open`, `window.from/to`, `gateway_enabled`, `pending`, `outbox`, `next_poll_after`, `tasks` (активные `sms_outbox`, статусы `pending`/`taken`) и `reminders` (все незавершённые напоминания, включая `scheduled` на будущее; поля `notification_id`, `appointment_id`, `kind`, `status`, `scheduled_at`, `outbox_id`, `phone`, `text`). Без `limit` возвращаются все задачи; при 404/405 — fallback.
+- `POST /gateway/sms/next` `{"device": "...", "id": 1?}` → `{"ok": true, "sms": {"id", "phone", "text", "attempt"} | null, "window_closed": bool, "task_unavailable": bool, "next_poll_after": 300, ...}`. Сервер проверяет активность записи и отменяет задачу, если запись отменена/удалена/время прошло.
+- `POST /gateway/sms/result` `{"id", "status": "sent"|"failed", "error", "device"}` → `{"ok": true}`; идемпотентно обновляет очередь и уведомление, пишет лог.
 
-Серверная часть и её AGENTS.md: `/opt/dikidi-sync/app/gateway.py`, `/opt/dikidi-sync/AGENTS.md`. В серверном `gateway.py` добавлен `GET /gateway/tasks`, в `db.py` — `list_sms_outbox(limit)` (2026-12-23).
+Поведение приложения: `GatewayApi.fetchState()` получает `/gateway/tasks` при каждой синхронизации и обновляет `GatewayState`; перед отправкой каждой SMS `GatewayService` повторно запрашивает состояние, выбирает первую `pending`-задачу и передаёт её `id` в `/gateway/sms/next`; после отчёта снова обновляет состояние. `GatewayState.saveState()` сохраняет объединённый список активных задач и запланированных напоминаний для отображения в MainActivity.
+
+Серверная часть и её AGENTS.md: `/opt/dikidi-sync/app/gateway.py`, `/opt/dikidi-sync/AGENTS.md`. Серверный API полного состояния, `reminders`, `take_next_sms(id)` и идемпотентный `sms_result` развёрнуты 2026-12-23.
 
 ## Правила и ограничения
 
